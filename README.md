@@ -4,7 +4,13 @@
 
 A dashboard built for the [Long Tail hackathon](https://superteam.fun/earn/hackathon/long-tail) (Analytics, Data & Media track). Data provided by [Coingecko](https://www.coingecko.com/en/api/).
 
-> Screenshots: see `docs/` (added at submission).
+![Survival curves by launchpad](docs/hero-and-curves.png)
+
+![Where the launches ended up](docs/outcomes.png)
+
+![What the survivors had at launch](docs/predictors.png)
+
+![Check a wallet's bags](docs/wallet.png)
 
 ## What it shows
 
@@ -59,7 +65,7 @@ The browser never sees the API key: `server.js` proxies a whitelist of `/onchain
 
 ## Method
 
-- **Cohorts.** For each venue and each age the snapshot asks the megafilter for pools created in the 24-hour window that many days ago, newest first, up to 200 pools. Several pools of the same token keep only the deepest. Dead pools stay in Coingecko's index, so a cohort is not biased toward survivors.
+- **Cohorts.** For each venue and each age the snapshot asks the megafilter for pools created in the 24-hour window that many days ago, newest first, up to 200 pools. Several pools of the same token keep only the deepest. Recent windows return full samples that include dead pools. Older windows thin out (Pump.fun returns under 100 pools at 60 days against thousands launched that day), and the pools still indexed are likelier to have seen activity, so survival from 14 days on should be read as an upper bound.
 - **Alive.** The token's deepest pool today holds at least $1,000 of liquidity and traded at least $100 in the last 24 hours. Both are needed: dust pools often keep bot pings with cents of volume. Graduated bonding-curve tokens are judged on the pool they migrated to.
 - **Direct DEX pools.** Launchpad graduates are removed from the Raydium / DAMM v2 / Orca cohorts, so a migration is not counted as a launch. Those cohorts are not all new tokens, which is why they are shown as context, not as launchpads.
 - **Snapshot, not panel.** Each age is a different sample of tokens taken on the same day, so the curves are cross-sectional. Sample sizes are printed everywhere.

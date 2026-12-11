@@ -4,6 +4,7 @@ const pct = (v, d = 0) => (v == null ? '–' : (v * 100).toFixed(d) + '%');
 const usd = v => (v == null ? '–' : v >= 1e9 ? '$' + (v / 1e9).toFixed(2) + 'B' : v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1e3 ? '$' + (v / 1e3).toFixed(1) + 'k' : '$' + Number(v).toFixed(v < 1 ? 4 : 2));
 const short = a => a.slice(0, 4) + '…' + a.slice(-4);
 const ALIVE_RESERVE = 1000, ALIVE_VOLUME = 100;
+const MIN_N = 20; // cohorts smaller than this are listed in tables but not drawn on the curve
 const LAUNCHPAD_COLORS = { 'pump-fun': 'var(--series-1)', 'raydium-launchlab': 'var(--series-2)', 'meteora-dbc': 'var(--series-3)' };
 const STATUS_META = {
   alive: { label: 'Alive', cls: 'sw-alive', color: 'var(--alive)' },
@@ -62,27 +63,29 @@ const launchpads = () => SNAP.venues.filter(v => v.kind === 'launchpad');
 const directs = () => SNAP.venues.filter(v => v.kind === 'direct');
 
 // ---------- hero ----------
-function per100(rate) {
-  if (rate == null) return null;
-  const v = rate * 100;
-  return v < 1 ? 'fewer than 1' : v < 10 ? v.toFixed(1).replace(/\.0$/, '') : Math.round(v);
+// "5 in 100", "1 in 200", or "none of 48" — whichever reads most naturally for the rate.
+function frac(c) {
+  const r = c.survival_rate;
+  if (!r) return `none of ${c.n}`;
+  if (r < 0.01) return `1 in ${Math.round(1 / r)}`;
+  const v = r * 100;
+  return `${v < 10 ? v.toFixed(1).replace(/\.0$/, '') : Math.round(v)} in 100`;
 }
 function headline() {
-  const lp = launchpads();
-  const parts = lp.map((v, i) => {
+  return launchpads().map((v, i) => {
     const c = cohort(v.id, 7);
-    return c && c.n ? { v, i, c, p: per100(c.survival_rate) } : null;
-  }).filter(Boolean).sort((a, b) => b.c.survival_rate - a.c.survival_rate);
-  return parts;
+    return c && c.n ? { v, i, c, p: frac(c) } : null;
+  }).filter(Boolean);
 }
 function renderHero() {
   const parts = headline();
   if (!parts.length) { $('#hero-line').textContent = 'The snapshot has no launchpad cohorts.'; return; }
   const top = parts[0], rest = parts.slice(1);
-  const html = `A week after launch, <span class="num s${top.i + 1}">${esc(top.p)} in 100</span> ${esc(top.v.name)} tokens are still alive.` +
-    (rest.length ? ` ${rest.map(r => `${esc(r.v.name)}: <span class="num s${r.i + 1}">${esc(r.p)} in 100</span>`).join(', ')}.` : '');
+  const only = top.c.survival_rate < 0.02 ? 'only ' : '';
+  const html = `A week after launch, ${only}<span class="num s${top.i + 1}">${esc(top.p)}</span> ${esc(top.v.name)} tokens ${top.c.survival_rate && top.c.survival_rate < 0.01 ? 'is' : 'are'} still alive.` +
+    (rest.length ? ` ${rest.map(r => `${esc(r.v.name)}: <span class="num s${r.i + 1}">${esc(r.p)}</span>`).join(', ')}.` : '');
   $('#hero-line').innerHTML = html;
-  const m30 = launchpads().map(v => ({ v, c: cohort(v.id, 30) })).filter(x => x.c && x.c.n >= 10);
+  const m30 = launchpads().map(v => ({ v, c: cohort(v.id, 30) })).filter(x => x.c && x.c.n >= MIN_N);
   const d1 = launchpads().map(v => ({ v, c: cohort(v.id, 1) })).filter(x => x.c && x.c.n);
   const sub = [];
   if (d1.length) sub.push(`After one day: ${d1.map(x => `${x.v.name} ${pct(x.c.survival_rate)}`).join(', ')}.`);
@@ -90,7 +93,7 @@ function renderHero() {
   sub.push(`Snapshot taken ${new Date(SNAP.generated_at).toUTCString().replace(':00 GMT', ' UTC')}.`);
   $('#hero-sub').textContent = sub.join(' ');
 
-  const text = `Still alive? ${parts.map(p => `${p.v.name}: ${p.p} in 100 tokens launched 7 days ago still have real liquidity today`).join('. ')}. Data: Coingecko API. ${location.origin}`;
+  const text = `Still alive? Of Solana tokens launched 7 days ago, ${parts.map(p => `${p.p} on ${p.v.name}`).join(', ')} still have real liquidity today. Data: Coingecko API. ${location.origin}`;
   $('#share-btn').addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(text); $('#share-hint').textContent = 'Copied.'; } catch { $('#share-hint').textContent = text; }
   });
@@ -103,15 +106,18 @@ function renderCurves() {
   const series = [
     ...launchpads().map((v, i) => ({ id: v.id, name: v.name, color: `var(--series-${i + 1})`, context: false })),
     ...(showDirect ? directs().map(v => ({ id: v.id, name: v.name, color: 'var(--context)', context: true })) : []),
-  ].map(s => ({ ...s, points: ages.map(a => { const c = cohort(s.id, a); return { age: a, rate: c && c.n ? c.survival_rate : null, n: c ? c.n : 0 }; }) }));
+  ].map(s => ({ ...s, points: ages.map(a => { const c = cohort(s.id, a); const n = c ? c.n : 0; return { age: a, rate: n >= MIN_N ? c.survival_rate : null, raw: n ? c.survival_rate : null, n }; }) }));
 
   const W = 960, H = 360, L = 48, R = 150, T = 16, B = 40;
+  const maxRate = Math.max(0.05, ...series.flatMap(s => s.points.map(p => p.rate || 0)));
+  const step = maxRate > 0.5 ? 0.25 : maxRate > 0.2 ? 0.1 : 0.05;
+  const yMax = Math.min(1, Math.ceil((maxRate * 1.08) / step) * step);
   const x = i => L + (i / (ages.length - 1)) * (W - L - R);
-  const y = r => T + (1 - r) * (H - T - B);
+  const y = r => T + (1 - r / yMax) * (H - T - B);
   let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Survival curves by venue">`;
-  for (const g of [0, 0.25, 0.5, 0.75, 1]) {
+  for (let g = 0; g <= yMax + 1e-9; g += step) {
     svg += `<line class="grid-line" x1="${L}" x2="${W - R}" y1="${y(g)}" y2="${y(g)}"/>`;
-    svg += `<text x="${L - 8}" y="${y(g) + 4}" text-anchor="end" class="tabular">${g * 100}%</text>`;
+    svg += `<text x="${L - 8}" y="${y(g) + 4}" text-anchor="end" class="tabular">${Math.round(g * 100)}%</text>`;
   }
   svg += `<line class="axis-line" x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}"/>`;
   ages.forEach((a, i) => { svg += `<text x="${x(i)}" y="${H - B + 20}" text-anchor="middle">${a}d</text>`; });
@@ -126,7 +132,7 @@ function renderCurves() {
     const last = [...pts].reverse().find(Boolean);
     if (last) {
       let ly = last[1];
-      while (labelYs.some(v => Math.abs(v - ly) < 14)) ly += 14;
+      while (labelYs.some(v => Math.abs(v - ly) < 16)) ly += 16;
       labelYs.push(ly);
       svg += `<text class="direct-label" x="${W - R + 10}" y="${ly + 4}" fill="${s.context ? 'var(--ink-2)' : 'var(--ink)'}">${esc(s.name)}</text>`;
     }
@@ -140,12 +146,13 @@ function renderCurves() {
     r.addEventListener('mousemove', e => {
       const i = Number(r.dataset.i);
       xh.setAttribute('x1', x(i)); xh.setAttribute('x2', x(i)); xh.setAttribute('visibility', 'visible');
-      showTip(`<div class="tt-title">${ages[i]} days after launch</div>` + series.map(s => { const p = s.points[i]; return `<div class="tt-row"><span><i class="swatch" style="background:${s.color}"></i>${esc(s.name)}</span><span>${p.rate == null ? 'no sample' : pct(p.rate, 1) + ' · n=' + p.n}</span></div>`; }).join(''), e.clientX, e.clientY);
+      showTip(`<div class="tt-title">${ages[i]} days after launch</div>` + series.map(s => { const p = s.points[i]; return `<div class="tt-row"><span><i class="swatch" style="background:${s.color}"></i>${esc(s.name)}</span><span>${!p.n ? 'no sample' : p.rate == null ? pct(p.raw, 1) + ' · n=' + p.n + ' (too few)' : pct(p.rate, 1) + ' · n=' + p.n}</span></div>`; }).join(''), e.clientX, e.clientY);
     });
     r.addEventListener('mouseleave', () => { xh.setAttribute('visibility', 'hidden'); hideTip(); });
   });
   $('#curves-chart-table').innerHTML = `<table><thead><tr><th>Venue</th>${ages.map(a => `<th class="num">${a}d</th>`).join('')}</tr></thead><tbody>` +
-    series.map(s => `<tr><td>${esc(s.name)}</td>${s.points.map(p => `<td class="num">${p.rate == null ? '–' : pct(p.rate, 1) + ' <span class="muted">(' + p.n + ')</span>'}</td>`).join('')}</tr>`).join('') + '</tbody></table>';
+    series.map(s => `<tr><td>${esc(s.name)}</td>${s.points.map(p => `<td class="num${p.rate == null ? ' muted' : ''}">${!p.n ? '–' : pct(p.raw, 1) + ' <span class="muted">(' + p.n + ')</span>'}</td>`).join('')}</tr>`).join('') + '</tbody></table>' +
+    `<p class="muted" style="font-size:.85rem">Sample size in brackets. Cohorts under ${MIN_N} tokens are greyed and not drawn on the chart.</p>`;
 }
 
 // ---------- outcomes ----------
@@ -190,13 +197,17 @@ function renderOutcomes() {
 function renderPredictors() {
   const P = SNAP.predictors;
   if (!P) { $('#predictors').hidden = true; return; }
-  $('#predictors-note').textContent = `Survival rate of ${P.basis}, split by what Coingecko knew about the token. Small groups are noisy: n is printed on every bar.`;
   const panels = [
     { title: 'Socials listed at launch', rows: P.social },
     { title: 'Developer holding', rows: P.dev_holding },
     { title: 'GeckoTerminal score', rows: P.gt_score },
     { title: 'Mint authority', rows: P.mint_authority },
-  ];
+  ].filter(p => p.rows.length > 1);
+  const soc = Object.fromEntries(P.social.map(r => [r.label, r]));
+  const lead = soc['has socials'] && soc['no socials'] && soc['no socials'].survival_rate > 0
+    ? `Tokens that listed a website, X or Telegram at launch survived ${(soc['has socials'].survival_rate / soc['no socials'].survival_rate).toFixed(1)}× as often as those that did not. `
+    : '';
+  $('#predictors-note').textContent = `${lead}Survival rate of ${P.basis}, split by what Coingecko knew about the token. Small groups are noisy: n is printed on every bar.`;
   const max = Math.max(0.01, ...panels.flatMap(p => p.rows.map(r => r.survival_rate)));
   $('#predictor-grid').innerHTML = panels.map(p => `<div class="predictor"><h3>${p.title}</h3>` +
     (p.rows.length ? p.rows.map(r => `<div class="bar-row"><span class="label">${esc(r.label)}</span><div class="track"><div class="fill" style="width:${(r.survival_rate / max * 100).toFixed(1)}%"></div></div><span class="val">${pct(r.survival_rate, 1)}<small>n=${r.n}</small></span></div>`).join('') : '<p class="muted">No data</p>') + '</div>').join('');
@@ -288,7 +299,7 @@ $('#lookup-form').addEventListener('submit', async e => {
       const o = await cg(`/onchain/networks/solana/pools/${deepest.addr}/ohlcv/${tf}`, { limit: tf === 'hour' ? 72 : 90 });
       spark = sparkline(o.data.attributes.ohlcv_list);
     } catch { /* no candles yet */ }
-    out.innerHTML = `<div class="verdict">${a.image_url ? `<img src="${esc(a.image_url)}" alt="">` : ''}<div><div class="v-name">${esc(a.name)} <span class="muted">${esc(a.symbol)}</span></div><div class="v-sub">first pool on ${esc(venue ? venue.name : first.dex)} · ${ageDays < 1 ? Math.round(ageDays * 24) + ' hours' : Math.round(ageDays) + ' days'} ago${graduated ? ' · graduated' : a.launchpad_details ? ' · ' + a.launchpad_details.graduation_percentage + '% to graduation' : ''}</div></div>${statusPill(status)}</div>` +
+    out.innerHTML = `<div class="verdict">${a.image_url ? `<img src="${esc(a.image_url)}" alt="">` : ''}<div><div class="v-name">${esc(a.name)} <span class="muted">${esc(a.symbol)}</span></div><div class="v-sub">first pool on ${esc(venue ? venue.name : first.dex)} · ${ageDays * 24 < 1 ? Math.max(1, Math.round(ageDays * 1440)) + ' minutes' : ageDays < 1 ? Math.round(ageDays * 24) + ' hours' : Math.round(ageDays) + ' days'} ago${graduated ? ' · graduated' : a.launchpad_details ? ' · ' + a.launchpad_details.graduation_percentage + '% to graduation' : ''}</div></div>${statusPill(status)}</div>` +
       `<div class="facts"><div><span>Liquidity (deepest pool)</span>${usd(deepest.reserve)}</div><div><span>24h volume</span>${usd(deepest.vol24)}</div><div><span>24h trades</span>${deepest.tx24}</div><div><span>FDV</span>${usd(deepest.fdv)}</div>` +
       `<div><span>GT score</span>${a.gt_score == null ? '–' : Math.round(a.gt_score)}</div><div><span>Developer holding</span>${a.developer_holding_percentage == null ? '–' : a.developer_holding_percentage + '%'}</div><div><span>Mint / freeze authority</span>${esc(a.mint_authority || '?')} / ${esc(a.freeze_authority || '?')}</div><div><span>Holders</span>${a.holders?.count ?? '–'}</div></div>` +
       (peers.length ? `<p>In this snapshot, ${pct(peerAlive.length / peers.length)} of ${peers.length} ${esc(venue.name)} tokens launched about ${nearestAge} day${nearestAge > 1 ? 's' : ''} ago are alive. This token's liquidity is higher than ${pct(rank)} of them.</p>` : '') +
