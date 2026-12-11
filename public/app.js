@@ -301,7 +301,7 @@ $('#lookup-form').addEventListener('submit', async e => {
 
 // ---------- wallet ----------
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
-const TOKEN_2022 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnwqTtvNb4qBW';
+const TOKEN_2022 = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 async function rpc(method, params) {
   const r = await fetch('/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
   const j = await r.json();
@@ -314,7 +314,9 @@ async function checkWallet(owner) {
   try {
     const accounts = [];
     for (const programId of [TOKEN_PROGRAM, TOKEN_2022]) {
-      const r = await rpc('getTokenAccountsByOwner', [owner, { programId }, { encoding: 'jsonParsed' }]);
+      let r;
+      try { r = await rpc('getTokenAccountsByOwner', [owner, { programId }, { encoding: 'jsonParsed' }]); }
+      catch (e) { if (programId === TOKEN_PROGRAM) throw e; continue; }
       for (const acc of r.value) {
         const info = acc.account.data.parsed.info;
         const amt = Number(info.tokenAmount.uiAmount);

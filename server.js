@@ -36,10 +36,14 @@ app.get('/api/cg/*', async (req, res) => {
   if (hit && hit.t > Date.now() - TTL_MS) return res.json(hit.body);
   try {
     const r = await fetch(url, { headers: { 'x-cg-pro-api-key': KEY, accept: 'application/json' } });
-    const body = await r.json();
+    const text = await r.text();
+    let body;
+    try { body = JSON.parse(text); } catch { body = { error: `upstream ${r.status}: ${text.slice(0, 200)}` }; }
     if (r.ok) cache.set(key, { t: Date.now(), body });
-    res.status(r.status).json(body);
+    else console.warn(`coingecko ${r.status} ${sub}`);
+    res.status(r.ok ? 200 : r.status).json(body);
   } catch (e) {
+    console.warn(`coingecko fetch failed ${sub}: ${e.message}`);
     res.status(502).json({ error: String(e) });
   }
 });
