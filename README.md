@@ -39,6 +39,7 @@ A snapshot (`data/snapshot.json`) ships in the repo so the dashboard renders imm
 ```bash
 npm run snapshot
 # options: SNAPSHOT_PAGES=5 (fewer pools per cohort), SNAPSHOT_ENRICH=0 (skip per-token info, much faster)
+node scripts/snapshot.js --from-raw   # re-judge the last sample with today's prices/volumes: ~100 calls, under a minute
 ```
 
 ## How Coingecko API is used
@@ -53,20 +54,20 @@ Everything in the dashboard comes from Coingecko's onchain (GeckoTerminal) endpo
 | `GET /onchain/networks/solana/pools/multi/{addresses}` | Liquidity, volume and trades of the pools graduates migrated to |
 | `GET /onchain/networks/solana/tokens/{address}/pools` | All pools of a token in the lookup |
 | `GET /onchain/networks/solana/pools/{address}/ohlcv/{timeframe}` | Price path since launch in the lookup |
-| `GET /onchain/networks/solana/dexes` | Venue ids |
 
-The browser never sees the API key: `server.js` proxies a whitelist of `/onchain/*` paths with a 60-second cache.
+The browser never sees the API key: `server.js` proxies a whitelist of `/onchain/*` paths with a 60-second cache and a per-client rate limit. Without a key the server still serves the committed snapshot; only the live panels need one.
 
 ## How Solana is used
 
 - Every number is about Solana onchain markets: pools, DEXes and launchpads on the `solana` network.
-- The wallet checker connects a Phantom wallet (or takes a pasted address), reads token accounts over Solana JSON-RPC (`getTokenAccountsByOwner`, Token and Token-2022 programs), and classifies each mint held. The RPC is relayed by `server.js` and configurable with `SOLANA_RPC`.
+- The wallet checker connects a Phantom wallet (or takes a pasted address), reads token accounts over Solana JSON-RPC (`getTokenAccountsByOwner`, Token and Token-2022 programs), and classifies up to 150 mints held. The RPC is relayed by `server.js` (read-only methods only) and configurable with `SOLANA_RPC`.
 - Token and pool links open on GeckoTerminal and Solscan.
 
 ## Method
 
 - **Cohorts.** For each venue and each age the snapshot asks the megafilter for pools created in the 24-hour window that many days ago, newest first, up to 200 pools. Several pools of the same token keep only the deepest. Recent windows return full samples that include dead pools. Older windows thin out (Pump.fun returns under 100 pools at 60 days against thousands launched that day), and the pools still indexed are likelier to have seen activity, so survival from 14 days on should be read as an upper bound.
-- **Alive.** The token's deepest pool today holds at least $1,000 of liquidity and traded at least $100 in the last 24 hours. Both are needed: dust pools often keep bot pings with cents of volume. Graduated bonding-curve tokens are judged on the pool they migrated to.
+- **Alive.** Real demand and real liquidity, judged today. Demand: at least $100 traded by at least 5 distinct wallets in the last 24 hours (dust pools keep bot pings with cents of volume). Liquidity: at least $1,000 in a DEX pool; a bonding curve reports a *virtual* reserve (about $1–2k on Pump.fun from the first second), so a token still on its curve must instead be worth at least $10,000, well above the ~$5k a fresh curve starts at. Graduated tokens are judged on the pool they migrated to; volume is the larger of that pool's and the token's total.
+- **Instant graduations.** A graduation completed within 60 seconds of pool creation is flagged: on Meteora DBC most "graduations" are bundled migrations at launch, not demand, which is why that launchpad shows a high graduation rate and a near-zero survival rate.
 - **Direct DEX pools.** Launchpad graduates are removed from the Raydium / DAMM v2 / Orca cohorts, so a migration is not counted as a launch. Those cohorts are not all new tokens, which is why they are shown as context, not as launchpads.
 - **Snapshot, not panel.** Each age is a different sample of tokens taken on the same day, so the curves are cross-sectional. Sample sizes are printed everywhere.
 

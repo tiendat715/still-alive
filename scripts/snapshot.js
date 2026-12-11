@@ -14,9 +14,15 @@ const RAW_DIR = path.resolve('data/raw');
 const PAGES = Number(process.env.SNAPSHOT_PAGES || 10);       // 20 pools per page
 const ENRICH = process.env.SNAPSHOT_ENRICH !== '0';          // per-token info (gt_score, dev holding, socials)
 const CONCURRENCY = Number(process.env.SNAPSHOT_CONCURRENCY || 4);
-// "Alive" needs both real liquidity and real trading: dust pools often keep bot pings with cents of volume.
+const FROM_RAW = process.argv.includes('--from-raw');          // reclassify the latest data/raw dump; only ~100 cheap calls
+// "Alive" needs real demand and real liquidity. Demand: $100 traded by 5+ wallets in 24h (dust pools keep bot pings
+// with cents of volume). Liquidity: $1k in a DEX pool; a bonding curve reports a virtual reserve (~$1-2k from the first
+// second on Pump.fun), so a token still on its curve must instead be worth $10k+, well above the ~$5k a fresh curve starts at.
 const ALIVE_RESERVE_USD = 1000;
 const ALIVE_VOLUME_USD = 100;
+const MIN_TRADERS = 5;
+const CURVE_MIN_FDV_USD = 10000;
+const INSTANT_GRADUATION_MS = 60_000;
 
 const VENUES = [
   { id: 'pump-fun', name: 'Pump.fun', kind: 'launchpad' },
@@ -104,7 +110,7 @@ async function samplePools(venue, ageDays) {
   return [...byToken.values()];
 }
 
-async function enrichTokens(rows) {
+async function enrichTokens(rows, withInfo) {
   const addrs = [...new Set(rows.map(r => r.token))];
   const launch = new Map();
   for (const group of chunk(addrs, 30)) {
@@ -113,13 +119,13 @@ async function enrichTokens(rows) {
       const a = t.attributes;
       launch.set(a.address, {
         launchpad: a.launchpad_details || null,
-        price: num(a.price_usd), tokenFdv: num(a.fdv_usd), tokenReserve: num(a.total_reserve_in_usd),
+        price: num(a.price_usd), tokenFdv: num(a.fdv_usd), tokenReserve: num(a.total_reserve_in_usd), tokenVol24: num(a.volume_usd?.h24),
         topPool: t.relationships?.top_pools?.data?.[0]?.id?.replace('solana_', '') || null,
       });
     }
   }
   const info = new Map();
-  if (ENRICH) {
+  if (withInfo) {
     await pmap(addrs, async addr => {
       try {
         const r = await cg(`/onchain/networks/solana/tokens/${addr}/info`);
@@ -147,7 +153,8 @@ async function migratedPoolMetrics(addresses) {
       const a = p.attributes; const tx = a.transactions?.h24 || {};
       out.set(a.address, {
         pool: a.address, dex: p.relationships.dex.data.id, reserve: num(a.reserve_in_usd), fdv: num(a.fdv_usd),
-        vol24: num(a.volume_usd?.h24), tx24: (tx.buys || 0) + (tx.sells || 0), locked: num(a.locked_liquidity_percentage),
+        vol24: num(a.volume_usd?.h24), tx24: (tx.buys || 0) + (tx.sells || 0), traders24: tx.unique_traders ?? null,
+        locked: num(a.locked_liquidity_percentage),
       });
     }
   }
@@ -156,15 +163,30 @@ async function migratedPoolMetrics(addresses) {
 
 function liveMetrics(row) {
   const m = row.migrated || row;
-  return { reserve: Math.max(m.reserve || 0, row.tokenReserve || 0), vol24: m.vol24 || 0, tx24: m.tx24 || 0, fdv: m.fdv ?? row.fdv, pool: m.pool || row.pool };
+  return {
+    reserve: Math.max(m.reserve || 0, row.tokenReserve || 0),
+    vol24: Math.max(m.vol24 || 0, row.tokenVol24 || 0),
+    tx24: m.tx24 || 0,
+    traders24: m.traders24 ?? null,
+    fdv: m.fdv ?? row.fdv,
+    pool: m.pool || row.pool,
+    onCurve: row.venueKind === 'launchpad' && !row.graduated,
+  };
+}
+
+function isAlive(m) {
+  const wallets = m.traders24 != null ? m.traders24 : m.tx24;
+  const demand = m.vol24 >= ALIVE_VOLUME_USD && wallets >= MIN_TRADERS;
+  const liquidity = m.onCurve ? (m.fdv || 0) >= CURVE_MIN_FDV_USD : m.reserve >= ALIVE_RESERVE_USD;
+  return demand && liquidity;
 }
 
 function classify(row) {
   const m = liveMetrics(row);
-  const alive = m.tx24 > 0 && m.reserve >= ALIVE_RESERVE_USD && m.vol24 >= ALIVE_VOLUME_USD;
+  const alive = isAlive(m);
   if (row.graduated) return alive ? 'graduated_alive' : 'graduated_dead';
   if (alive) return 'alive';
-  if (m.tx24 > 0) return 'zombie';
+  if (m.tx24 > 0 || m.vol24 > 0) return 'zombie';
   return 'dead';
 }
 
@@ -185,6 +207,7 @@ function summarize(rows, excluded = 0) {
     survival_rate: n ? survivors.length / n : null,
     activity_rate: n ? rows.filter(r => liveMetrics(r).tx24 > 0).length / n : null,
     graduation_rate: n ? rows.filter(r => r.graduated).length / n : null,
+    instant_graduations: rows.filter(r => r.instant).length,
     median_reserve_survivors: median(survivors.map(liveReserve)),
     median_fdv_survivors: median(survivors.map(r => liveMetrics(r).fdv)),
     total_reserve_survivors: survivors.reduce((s, r) => s + liveReserve(r), 0),
@@ -206,25 +229,41 @@ function predictorTable(rows, keyFn, labels) {
   return labels.filter(l => groups[l]).map(l => ({ label: l, n: groups[l].n, survival_rate: groups[l].survived / groups[l].n }));
 }
 
+function loadRaw() {
+  const files = fs.readdirSync(RAW_DIR).filter(f => f.startsWith('rows-')).sort();
+  if (!files.length) throw new Error('no data/raw/rows-*.json to recompute from');
+  const rows = JSON.parse(fs.readFileSync(path.join(RAW_DIR, files.at(-1))));
+  console.log(`recomputing from ${files.at(-1)} (${rows.length} rows)`);
+  const cohorts = [];
+  for (const venue of VENUES) for (const age of AGES_DAYS) {
+    cohorts.push({ venue: venue.id, venueName: venue.name, kind: venue.kind, ageDays: age, rows: rows.filter(r => r.venue === venue.id && r.ageDays === age) });
+  }
+  return { cohorts, allRows: rows };
+}
+
 async function main() {
   fs.mkdirSync(RAW_DIR, { recursive: true });
   const t0 = Date.now();
-  const cohorts = [];
-  const allRows = [];
+  let cohorts = [], allRows = [];
 
-  for (const venue of VENUES) {
-    for (const age of AGES_DAYS) {
-      process.stdout.write(`[${venue.id} ${age}d] sampling... `);
-      const rows = await samplePools(venue, age);
-      console.log(`${rows.length} tokens`);
-      for (const r of rows) { r.venue = venue.id; r.venueKind = venue.kind; r.ageDays = age; }
-      cohorts.push({ venue: venue.id, venueName: venue.name, kind: venue.kind, ageDays: age, rows });
-      allRows.push(...rows);
+  if (FROM_RAW) {
+    ({ cohorts, allRows } = loadRaw());
+  } else {
+    for (const venue of VENUES) {
+      for (const age of AGES_DAYS) {
+        process.stdout.write(`[${venue.id} ${age}d] sampling... `);
+        const rows = await samplePools(venue, age);
+        console.log(`${rows.length} tokens`);
+        for (const r of rows) { r.venue = venue.id; r.venueKind = venue.kind; r.ageDays = age; }
+        cohorts.push({ venue: venue.id, venueName: venue.name, kind: venue.kind, ageDays: age, rows });
+        allRows.push(...rows);
+      }
     }
   }
 
-  console.log(`enriching ${allRows.length} tokens (ENRICH=${ENRICH})...`);
-  const { launch, info } = await enrichTokens(allRows);
+  const withInfo = ENRICH && !FROM_RAW;
+  console.log(`enriching ${allRows.length} tokens (token info: ${withInfo})...`);
+  const { launch, info } = await enrichTokens(allRows, withInfo);
   for (const r of allRows) {
     const l = launch.get(r.token);
     r.graduated = !!l?.launchpad?.completed;
@@ -232,6 +271,8 @@ async function main() {
     r.gradPct = l?.launchpad?.graduation_percentage ?? null;
     r.migratedPool = l?.launchpad?.migrated_destination_pool_address || null;
     r.tokenReserve = l?.tokenReserve ?? null;
+    r.tokenVol24 = l?.tokenVol24 ?? null;
+    r.instant = !!(r.graduatedAt && r.created && Date.parse(r.graduatedAt) - Date.parse(r.created) < INSTANT_GRADUATION_MS);
     Object.assign(r, info.get(r.token) || {});
   }
   const migrated = await migratedPoolMetrics(allRows.filter(r => r.migratedPool).map(r => r.migratedPool));
@@ -249,7 +290,7 @@ async function main() {
   const launchpadRows = studyRows.filter(r => r.venueKind === 'launchpad' && r.ageDays >= 3);
   const snapshot = {
     generated_at: new Date().toISOString(),
-    params: { pages: PAGES, alive_reserve_usd: ALIVE_RESERVE_USD, alive_volume_usd: ALIVE_VOLUME_USD, ages_days: AGES_DAYS, enriched: ENRICH },
+    params: { pages: PAGES, alive_reserve_usd: ALIVE_RESERVE_USD, alive_volume_usd: ALIVE_VOLUME_USD, min_traders: MIN_TRADERS, curve_min_fdv_usd: CURVE_MIN_FDV_USD, instant_graduation_s: INSTANT_GRADUATION_MS / 1000, ages_days: AGES_DAYS, enriched: ENRICH },
     venues: VENUES,
     cohorts: cohorts.map(c => ({ venue: c.venue, venueName: c.venueName, kind: c.kind, ageDays: c.ageDays, ...summarize(c.rows, c.excluded || 0) })),
     predictors: ENRICH ? {
@@ -263,17 +304,17 @@ async function main() {
       const m = liveMetrics(r);
       return {
         token: r.token, pool: m.pool, venue: r.venue, ageDays: r.ageDays, name: r.name, symbol: r.symbol || null, image: r.image || null,
-        created: r.created, status: r.status, reserve: m.reserve, fdv: m.fdv, vol24: m.vol24, tx24: m.tx24,
-        graduated: r.graduated, gradPct: r.gradPct, migratedPool: r.migratedPool,
+        created: r.created, status: r.status, reserve: m.reserve, fdv: m.fdv, vol24: m.vol24, tx24: m.tx24, traders24: m.traders24,
+        graduated: r.graduated, instant: r.instant, gradPct: r.gradPct, migratedPool: r.migratedPool,
         gtScore: r.gtScore ?? null, devHold: r.devHold ?? null, social: r.social ?? null, mintAuth: r.mintAuth ?? null, holders: r.holders ?? null,
       };
     }),
     api_calls: calls,
   };
   fs.writeFileSync(OUT, JSON.stringify(snapshot));
-  fs.writeFileSync(path.join(RAW_DIR, `rows-${Date.now()}.json`), JSON.stringify(allRows));
+  if (!FROM_RAW) fs.writeFileSync(path.join(RAW_DIR, `rows-${Date.now()}.json`), JSON.stringify(allRows));
   console.log(`done: ${studyRows.length} tokens in study (${allRows.length} sampled), ${calls} API calls, ${((Date.now() - t0) / 1000).toFixed(0)}s -> ${OUT}`);
-  for (const c of snapshot.cohorts) console.log(`  ${c.venueName.padEnd(18)} ${String(c.ageDays).padStart(2)}d n=${String(c.n).padStart(3)} survival=${c.survival_rate == null ? '-' : (c.survival_rate * 100).toFixed(1) + '%'} graduated=${(c.graduation_rate * 100).toFixed(1)}%`);
+  for (const c of snapshot.cohorts) console.log(`  ${c.venueName.padEnd(18)} ${String(c.ageDays).padStart(2)}d n=${String(c.n).padStart(3)} survival=${c.survival_rate == null ? '-' : (c.survival_rate * 100).toFixed(1) + '%'} graduated=${(c.graduation_rate * 100).toFixed(1)}% instant=${c.instant_graduations}`);
 }
 
 main().catch(e => { console.error(e); process.exit(1); });

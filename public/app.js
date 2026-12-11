@@ -3,7 +3,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const pct = (v, d = 0) => (v == null ? '–' : (v * 100).toFixed(d) + '%');
 const usd = v => (v == null ? '–' : v >= 1e9 ? '$' + (v / 1e9).toFixed(2) + 'B' : v >= 1e6 ? '$' + (v / 1e6).toFixed(2) + 'M' : v >= 1e3 ? '$' + (v / 1e3).toFixed(1) + 'k' : '$' + Number(v).toFixed(v < 1 ? 4 : 2));
 const short = a => a.slice(0, 4) + '…' + a.slice(-4);
-const ALIVE_RESERVE = 1000, ALIVE_VOLUME = 100;
+const ALIVE_RESERVE = 1000, ALIVE_VOLUME = 100, MIN_TRADERS = 5, CURVE_MIN_FDV = 10000;
 const MIN_N = 20; // cohorts smaller than this are listed in tables but not drawn on the curve
 const LAUNCHPAD_COLORS = { 'pump-fun': 'var(--series-1)', 'raydium-launchlab': 'var(--series-2)', 'meteora-dbc': 'var(--series-3)' };
 const STATUS_META = {
@@ -35,6 +35,8 @@ const hideTip = () => { tip.hidden = true; };
 let SNAP = null;
 let showDirect = false;
 let selectedAge = 7;
+let curveMetric = 'survival_rate'; // or 'activity_rate'
+const CURVE_METRICS = { survival_rate: 'Alive', activity_rate: 'Still trading' };
 
 async function init() {
   try {
@@ -66,10 +68,9 @@ const directs = () => SNAP.venues.filter(v => v.kind === 'direct');
 // "5 in 100", "1 in 200", or "none of 48" — whichever reads most naturally for the rate.
 function frac(c) {
   const r = c.survival_rate;
-  if (!r) return `none of ${c.n}`;
+  if (!r) return c.n >= 100 ? `under 1 in ${c.n}` : `none of ${c.n} sampled`;
   if (r < 0.01) return `1 in ${Math.round(1 / r)}`;
-  const v = r * 100;
-  return `${v < 10 ? v.toFixed(1).replace(/\.0$/, '') : Math.round(v)} in 100`;
+  return `${Math.max(1, Math.round(r * 100))} in 100`;
 }
 function headline() {
   return launchpads().map((v, i) => {
@@ -81,7 +82,7 @@ function renderHero() {
   const parts = headline();
   if (!parts.length) { $('#hero-line').textContent = 'The snapshot has no launchpad cohorts.'; return; }
   const top = parts[0], rest = parts.slice(1);
-  const only = top.c.survival_rate < 0.02 ? 'only ' : '';
+  const only = top.c.survival_rate && top.c.survival_rate < 0.02 ? 'only ' : '';
   const html = `A week after launch, ${only}<span class="num s${top.i + 1}">${esc(top.p)}</span> ${esc(top.v.name)} tokens ${top.c.survival_rate && top.c.survival_rate < 0.01 ? 'is' : 'are'} still alive.` +
     (rest.length ? ` ${rest.map(r => `${esc(r.v.name)}: <span class="num s${r.i + 1}">${esc(r.p)}</span>`).join(', ')}.` : '');
   $('#hero-line').innerHTML = html;
@@ -90,10 +91,13 @@ function renderHero() {
   const sub = [];
   if (d1.length) sub.push(`After one day: ${d1.map(x => `${x.v.name} ${pct(x.c.survival_rate)}`).join(', ')}.`);
   if (m30.length) sub.push(`After 30 days: ${m30.map(x => `${x.v.name} ${pct(x.c.survival_rate)} (n=${x.c.n})`).join(', ')}.`);
+  for (const c of SNAP.cohorts.filter(c => c.kind === 'launchpad' && c.ageDays === 1 && c.n >= MIN_N && c.instant_graduations / c.n >= 0.25)) {
+    sub.push(`${c.venueName}: ${pct(c.instant_graduations / c.n)} of launches "graduate" within a minute of creation, yet ${pct(1 - c.survival_rate, 1)} are dead a day later.`);
+  }
   sub.push(`Snapshot taken ${new Date(SNAP.generated_at).toUTCString().replace(':00 GMT', ' UTC')}.`);
   $('#hero-sub').textContent = sub.join(' ');
 
-  const text = `Still alive? Of Solana tokens launched 7 days ago, ${parts.map(p => `${p.p} on ${p.v.name}`).join(', ')} still have real liquidity today. Data: Coingecko API. ${location.origin}`;
+  const text = `Still alive? Of Solana tokens launched 7 days ago, ${parts.map(p => `${p.p} on ${p.v.name}`).join(', ')} are still alive today (real trades, real liquidity). Data: Coingecko API. ${location.origin}`;
   $('#share-btn').addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(text); $('#share-hint').textContent = 'Copied.'; } catch { $('#share-hint').textContent = text; }
   });
@@ -106,7 +110,11 @@ function renderCurves() {
   const series = [
     ...launchpads().map((v, i) => ({ id: v.id, name: v.name, color: `var(--series-${i + 1})`, context: false })),
     ...(showDirect ? directs().map(v => ({ id: v.id, name: v.name, color: 'var(--context)', context: true })) : []),
-  ].map(s => ({ ...s, points: ages.map(a => { const c = cohort(s.id, a); const n = c ? c.n : 0; return { age: a, rate: n >= MIN_N ? c.survival_rate : null, raw: n ? c.survival_rate : null, n }; }) }));
+  ].map(s => ({ ...s, points: ages.map(a => { const c = cohort(s.id, a); const n = c ? c.n : 0; return { age: a, rate: n >= MIN_N ? c[curveMetric] : null, raw: n ? c[curveMetric] : null, n }; }) }));
+  const chips = $('#metric-chips');
+  chips.innerHTML = Object.entries(CURVE_METRICS).map(([k, l]) => `<button class="chip" role="tab" aria-selected="${k === curveMetric}" data-metric="${k}">${l}</button>`).join('');
+  chips.querySelectorAll('.chip').forEach(b => b.addEventListener('click', () => { curveMetric = b.dataset.metric; renderCurves(); }));
+  $('#curves-title').textContent = curveMetric === 'survival_rate' ? 'Share of launches still alive, by days since launch' : 'Share of launches with any trade in the last 24 hours, by days since launch';
 
   const W = 960, H = 360, L = 48, R = 150, T = 16, B = 40;
   const maxRate = Math.max(0.05, ...series.flatMap(s => s.points.map(p => p.rate || 0)));
@@ -177,7 +185,7 @@ function renderOutcomes() {
   $('#outcomes-note').textContent = `Tokens whose pool was created ${selectedAge} day${selectedAge > 1 ? 's' : ''} ago, judged today. Graduated means the bonding curve completed and liquidity moved to a DEX pool.`;
   $('#outcomes-chart').innerHTML = rows.map(({ v, c }) => {
     const ps = parts(c);
-    return `<div class="stack-row"><div class="name">${esc(v.name)}<span class="n">${v.kind === 'direct' ? 'direct DEX pools · ' : ''}n=${c.n}${c.graduation_rate ? ' · ' + pct(c.graduation_rate) + ' graduated' : ''}</span></div>` +
+    return `<div class="stack-row"><div class="name">${esc(v.name)}<span class="n">${v.kind === 'direct' ? 'direct DEX pools · ' : ''}n=${c.n}${c.graduation_rate ? ' · ' + pct(c.graduation_rate) + ' graduated' : ''}${c.instant_graduations ? ' (' + pct(c.instant_graduations / c.n) + ' within 60s of creation)' : ''}</span></div>` +
       `<div class="stack-bar" role="img" aria-label="${ps.map(p => p.label + ' ' + p.n).join(', ')}">${ps.filter(p => p.n).map(p => `<div class="${p.cls}" style="width:${(p.n / c.n * 100).toFixed(2)}%" data-tip="${esc(p.label)}: ${p.n} of ${c.n} (${pct(p.n / c.n, 1)})"></div>`).join('')}</div>` +
       `<div class="pct">${pct(c.survival_rate, 1)}<small>alive</small></div></div>`;
   }).join('') + `<div class="legend">${parts({ alive: 0, graduated_alive: 0, graduated_dead: 0, zombie: 0, dead: 0 }).map(p => `<span><i class="swatch ${p.cls}"></i>${p.label}</span>`).join('')}</div>`;
@@ -194,23 +202,38 @@ function renderOutcomes() {
 }
 
 // ---------- predictors ----------
+// Computed in the browser from the token list so the outcome can be switched: "alive" is rare, "still trading" has more signal.
+let predictorOutcome = 'trading';
+const OUTCOMES = {
+  trading: { label: 'Still trading', desc: 'any trade in the last 24 hours', test: t => t.tx24 > 0 },
+  alive: { label: 'Alive', desc: 'the full alive rule', test: t => t.status === 'alive' || t.status === 'graduated_alive' },
+};
+function table(rows, keyFn, labels, test) {
+  const g = {};
+  for (const r of rows) { const k = keyFn(r); if (k == null) continue; g[k] ??= { n: 0, hit: 0 }; g[k].n++; if (test(r)) g[k].hit++; }
+  return labels.filter(l => g[l]).map(l => ({ label: l, n: g[l].n, rate: g[l].hit / g[l].n }));
+}
 function renderPredictors() {
-  const P = SNAP.predictors;
-  if (!P) { $('#predictors').hidden = true; return; }
+  const base = SNAP.tokens.filter(t => SNAP.venues.find(v => v.id === t.venue)?.kind === 'launchpad' && t.ageDays >= 3 && t.social != null);
+  if (!base.length) { $('#predictors').hidden = true; return; }
+  const O = OUTCOMES[predictorOutcome];
   const panels = [
-    { title: 'Socials listed at launch', rows: P.social },
-    { title: 'Developer holding', rows: P.dev_holding },
-    { title: 'GeckoTerminal score', rows: P.gt_score },
-    { title: 'Mint authority', rows: P.mint_authority },
+    { title: 'Socials listed at launch', rows: table(base, t => (t.social ? 'has socials' : 'no socials'), ['has socials', 'no socials'], O.test) },
+    { title: 'Developer holding', rows: table(base, t => (t.devHold == null ? null : t.devHold === 0 ? '0%' : t.devHold < 5 ? '0-5%' : t.devHold < 20 ? '5-20%' : '>20%'), ['0%', '0-5%', '5-20%', '>20%'], O.test) },
+    { title: 'GeckoTerminal score', rows: table(base, t => (t.gtScore == null ? null : t.gtScore < 20 ? '<20' : t.gtScore < 40 ? '20-40' : t.gtScore < 60 ? '40-60' : '60+'), ['<20', '20-40', '40-60', '60+'], O.test) },
+    { title: 'Mint authority', rows: table(base, t => (t.mintAuth == null ? null : t.mintAuth === 'no' ? 'revoked' : 'active'), ['revoked', 'active'], O.test) },
   ].filter(p => p.rows.length > 1);
-  const soc = Object.fromEntries(P.social.map(r => [r.label, r]));
-  const lead = soc['has socials'] && soc['no socials'] && soc['no socials'].survival_rate > 0
-    ? `Tokens that listed a website, X or Telegram at launch survived ${(soc['has socials'].survival_rate / soc['no socials'].survival_rate).toFixed(1)}× as often as those that did not. `
+  const soc = Object.fromEntries(panels[0]?.rows.map(r => [r.label, r]) || []);
+  const lead = soc['has socials'] && soc['no socials'] && soc['no socials'].rate > 0
+    ? `Tokens that listed a website, X or Telegram at launch were ${(soc['has socials'].rate / soc['no socials'].rate).toFixed(1)}× as likely to be ${O.label.toLowerCase()} as those that did not. `
     : '';
-  $('#predictors-note').textContent = `${lead}Survival rate of ${P.basis}, split by what Coingecko knew about the token. Small groups are noisy: n is printed on every bar.`;
-  const max = Math.max(0.01, ...panels.flatMap(p => p.rows.map(r => r.survival_rate)));
+  $('#predictors-note').innerHTML = `${esc(lead)}Share of launchpad tokens aged 3 days or more (n=${base.length}) that are <b>${O.label.toLowerCase()}</b> today (${O.desc}), split by what Coingecko knew about the token. Small groups are noisy: n is printed on every bar.`;
+  const max = Math.max(0.01, ...panels.flatMap(p => p.rows.map(r => r.rate)));
   $('#predictor-grid').innerHTML = panels.map(p => `<div class="predictor"><h3>${p.title}</h3>` +
-    (p.rows.length ? p.rows.map(r => `<div class="bar-row"><span class="label">${esc(r.label)}</span><div class="track"><div class="fill" style="width:${(r.survival_rate / max * 100).toFixed(1)}%"></div></div><span class="val">${pct(r.survival_rate, 1)}<small>n=${r.n}</small></span></div>`).join('') : '<p class="muted">No data</p>') + '</div>').join('');
+    p.rows.map(r => `<div class="bar-row"><span class="label">${esc(r.label)}</span><div class="track"><div class="fill" style="width:${(r.rate / max * 100).toFixed(1)}%"></div></div><span class="val">${pct(r.rate, 1)}<small>n=${r.n}</small></span></div>`).join('') + '</div>').join('');
+  const chips = $('#outcome-chips');
+  chips.innerHTML = Object.entries(OUTCOMES).map(([k, o]) => `<button class="chip" role="tab" aria-selected="${k === predictorOutcome}" data-outcome="${k}">${o.label}</button>`).join('');
+  chips.querySelectorAll('.chip').forEach(b => b.addEventListener('click', () => { predictorOutcome = b.dataset.outcome; renderPredictors(); }));
 }
 
 function renderMethodMeta() {
@@ -242,15 +265,18 @@ async function loadPulse() {
     const rate = t.perHour >= 100 ? Math.round(t.perHour).toLocaleString() : t.perHour.toFixed(1);
     return `<div class="tile"><div class="t-name">${esc(t.v.name)}</div><div class="t-big">${rate}<span class="t-sub"> launches / hour</span></div>` +
       `<div class="t-sub">${t.withBuyer} of the ${t.n} newest got a buyer · ${t.withLiq} hold ≥ $1k</div>` +
-      `<ul class="t-list">${t.newest.map(p => `<li><a href="https://www.geckoterminal.com/solana/pools/${esc(p.pool)}" target="_blank" rel="noopener">${esc(p.name)}</a><b>${usd(p.fdv)} FDV</b></li>`).join('')}</ul></div>`;
+      `<ul class="t-list">${t.newest.map(p => `<li><a href="https://www.geckoterminal.com/solana/pools/${esc(p.pool)}" target="_blank" rel="noopener">${esc(p.name)}</a><b>${p.fdv >= 1 ? usd(p.fdv) + ' FDV' : 'no price yet'}</b></li>`).join('')}</ul></div>`;
   }).join('');
 }
 
 // ---------- token lookup ----------
-function classifyMetrics(reserve, vol24, tx24) {
-  const alive = (tx24 == null || tx24 > 0) && (reserve || 0) >= ALIVE_RESERVE && (vol24 || 0) >= ALIVE_VOLUME;
-  if (alive) return 'alive';
-  if ((tx24 || 0) > 0 || (vol24 || 0) > 0) return 'zombie';
+// Same rule as scripts/snapshot.js. Unknown wallet counts (token-level data) do not fail the demand test.
+function classifyMetrics(m) {
+  const wallets = m.traders24 ?? m.tx24 ?? MIN_TRADERS;
+  const demand = (m.vol24 || 0) >= ALIVE_VOLUME && wallets >= MIN_TRADERS;
+  const liquidity = m.onCurve ? (m.fdv || 0) >= CURVE_MIN_FDV : (m.reserve || 0) >= ALIVE_RESERVE;
+  if (demand && liquidity) return 'alive';
+  if ((m.tx24 || 0) > 0 || (m.vol24 || 0) > 0) return 'zombie';
   return 'dead';
 }
 function statusPill(status) {
@@ -280,12 +306,14 @@ $('#lookup-form').addEventListener('submit', async e => {
       cg(`/onchain/networks/solana/tokens/${mint}/pools`, { sort: 'h24_volume_usd_liquidity_desc' }),
     ]);
     const a = info.data.attributes;
-    const pools = (poolsRes.data || []).map(p => ({ addr: p.attributes.address, dex: p.relationships.dex.data.id, name: p.attributes.name, created: p.attributes.pool_created_at, reserve: Number(p.attributes.reserve_in_usd) || 0, vol24: Number(p.attributes.volume_usd?.h24) || 0, tx24: (p.attributes.transactions?.h24?.buys || 0) + (p.attributes.transactions?.h24?.sells || 0), fdv: Number(p.attributes.fdv_usd) }));
+    const pools = (poolsRes.data || []).map(p => ({ addr: p.attributes.address, dex: p.relationships.dex.data.id, name: p.attributes.name, created: p.attributes.pool_created_at, reserve: Number(p.attributes.reserve_in_usd) || 0, vol24: Number(p.attributes.volume_usd?.h24) || 0, tx24: (p.attributes.transactions?.h24?.buys || 0) + (p.attributes.transactions?.h24?.sells || 0), traders24: p.attributes.transactions?.h24?.unique_traders ?? null, fdv: Number(p.attributes.fdv_usd) }));
     if (!pools.length) { out.innerHTML = `<p class="error">Coingecko knows the token but has no pools for it.</p>`; return; }
     const deepest = [...pools].sort((x, y) => y.reserve - x.reserve)[0];
+    const busiest = [...pools].sort((x, y) => y.vol24 - x.vol24)[0];
     const first = [...pools].sort((x, y) => Date.parse(x.created) - Date.parse(y.created))[0];
     const graduated = !!a.launchpad_details?.completed;
-    let status = classifyMetrics(deepest.reserve, deepest.vol24, deepest.tx24);
+    const onCurve = !!a.launchpad_details && !graduated;
+    let status = classifyMetrics({ reserve: deepest.reserve, vol24: busiest.vol24, tx24: busiest.tx24, traders24: busiest.traders24, fdv: deepest.fdv, onCurve });
     if (graduated) status = status === 'alive' ? 'graduated_alive' : 'graduated_dead';
     const ageDays = (Date.now() - Date.parse(first.created)) / 864e5;
     const venue = SNAP.venues.find(v => v.id === first.dex);
@@ -299,7 +327,7 @@ $('#lookup-form').addEventListener('submit', async e => {
       const o = await cg(`/onchain/networks/solana/pools/${deepest.addr}/ohlcv/${tf}`, { limit: tf === 'hour' ? 72 : 90 });
       spark = sparkline(o.data.attributes.ohlcv_list);
     } catch { /* no candles yet */ }
-    out.innerHTML = `<div class="verdict">${a.image_url ? `<img src="${esc(a.image_url)}" alt="">` : ''}<div><div class="v-name">${esc(a.name)} <span class="muted">${esc(a.symbol)}</span></div><div class="v-sub">first pool on ${esc(venue ? venue.name : first.dex)} · ${ageDays * 24 < 1 ? Math.max(1, Math.round(ageDays * 1440)) + ' minutes' : ageDays < 1 ? Math.round(ageDays * 24) + ' hours' : Math.round(ageDays) + ' days'} ago${graduated ? ' · graduated' : a.launchpad_details ? ' · ' + a.launchpad_details.graduation_percentage + '% to graduation' : ''}</div></div>${statusPill(status)}</div>` +
+    out.innerHTML = `<div class="verdict">${a.image_url ? `<img src="${esc(a.image_url)}" alt="">` : ''}<div><div class="v-name">${esc(a.name)} <span class="muted">${esc(a.symbol)}</span></div><div class="v-sub">oldest listed pool on ${esc(venue ? venue.name : first.dex)} · ${ageDays * 24 < 1 ? Math.max(1, Math.round(ageDays * 1440)) + ' minutes' : ageDays < 1 ? Math.round(ageDays * 24) + ' hours' : Math.round(ageDays) + ' days'} ago${graduated ? ' · graduated' : a.launchpad_details ? ' · ' + a.launchpad_details.graduation_percentage + '% to graduation' : ''}</div></div>${statusPill(status)}</div>` +
       `<div class="facts"><div><span>Liquidity (deepest pool)</span>${usd(deepest.reserve)}</div><div><span>24h volume</span>${usd(deepest.vol24)}</div><div><span>24h trades</span>${deepest.tx24}</div><div><span>FDV</span>${usd(deepest.fdv)}</div>` +
       `<div><span>GT score</span>${a.gt_score == null ? '–' : Math.round(a.gt_score)}</div><div><span>Developer holding</span>${a.developer_holding_percentage == null ? '–' : a.developer_holding_percentage + '%'}</div><div><span>Mint / freeze authority</span>${esc(a.mint_authority || '?')} / ${esc(a.freeze_authority || '?')}</div><div><span>Holders</span>${a.holders?.count ?? '–'}</div></div>` +
       (peers.length ? `<p>In this snapshot, ${pct(peerAlive.length / peers.length)} of ${peers.length} ${esc(venue.name)} tokens launched about ${nearestAge} day${nearestAge > 1 ? 's' : ''} ago are alive. This token's liquidity is higher than ${pct(rank)} of them.</p>` : '') +
@@ -345,7 +373,7 @@ async function checkWallet(owner) {
       const t = found.get(acc.mint);
       if (!t) return { ...acc, known: false, status: 'dead', value: 0 };
       const reserve = Number(t.total_reserve_in_usd) || 0, vol24 = Number(t.volume_usd?.h24) || 0;
-      let status = classifyMetrics(reserve, vol24, null);
+      let status = classifyMetrics({ reserve, vol24, fdv: Number(t.fdv_usd) || 0, onCurve: !!t.launchpad_details && !t.launchpad_details.completed });
       if (t.launchpad_details?.completed) status = status === 'alive' ? 'graduated_alive' : 'graduated_dead';
       return { ...acc, known: true, name: t.name, symbol: t.symbol, image: t.image_url, price: Number(t.price_usd) || 0, reserve, vol24, status, value: acc.amount * (Number(t.price_usd) || 0), graduated: !!t.launchpad_details?.completed };
     }).sort((a, b) => b.value - a.value);
